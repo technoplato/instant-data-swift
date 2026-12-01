@@ -1,3 +1,13 @@
+## December 1st, 2026 at 5:15:00 p.m. EST — instant-data-swift `0ecdbf7c` (last implementation commit before the v1.9.89 release record) release(#1805): v1.9.89, structural attrs-hash caching across reconnects and cold relaunches
+
+- **Implementation commits:** #1805 structural `attrs-hash` caching `886c1c5d` red, `0ecdbf7c` green
+- **Change:** send cached `attrs-hash` on WebSocket `init`, hydrate `serverAttributes` when `init-ok` returns `attrs-unchanged?: true` (skipping redundant SQLite attribute application), and persist updated `attrs` + `attrs-hash` in `instant_sync_metadata` on `init-ok` and `refresh-ok` with zero schema migration and full Instant Cloud backward compatibility
+- **Issues:** [#1805](https://issues.pisspoursoftware.xyz/issues/1805)
+- **Details:**
+  - Measured on M5 build queue (`attrs-hash-1805`): `InstantInitialAttributeSyncTests` 4/4 pass, `InstantLiveRefreshAttributeContextReuseTests` 2/2 pass, `InstantLiveFrameDecodeTests` 4/4 pass (10/10 in 3 suites, `0.315 s`)
+  - Live M5 self-hosted server WS bench: `:init-ok` `1,110,452 -> 709` bytes (`-99.94%`, `56.3 -> 5.0 ms`), stale hash auto-recovers (`1,110,452` bytes)
+- **Files:** `Sources/InstantSwiftDataCore/InstantLiveTransport.swift`, `Sources/InstantSwiftDataCore/InstantRuntimeLiveSession.swift`, `Sources/InstantSwiftDataCore/InstantRuntime.swift`, `Tests/InstantSwiftDataCoreTests/InstantInitialAttributeSyncTests.swift`, `docs/releases/v1.9.89.md`
+
 ## November 26th, 2026 at 10:52:27 a.m. EST — scribe `dcd3239cfcf8130b56e7489dd541f53e68dd4033` land(#2995): share-scrub 16, pictures-only broadcasts, the stream's reviewer, the share's memory (changelog `767598d81`)
 
 - **Implementation commits:** 37 commits of agent/claude/pictures-only-2995, red then green, from `6ed9dcae8` to `bf72be9e3`, landed by the merge queue as `dcd3239cf`

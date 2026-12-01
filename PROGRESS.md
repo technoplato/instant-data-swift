@@ -1,3 +1,18 @@
+## 2026-12-01 17:15:00 EST — attrs-hash-1805 (#1805): v1.9.89, cache server attrs by structural attrs-hash across reconnects and cold relaunches
+
+- **Why:** on the first live session against the self-hosted M5 Instant server (Build 440, `9df0cf57`), every WebSocket
+  `:init-ok` sent `1,110,452` bytes (`3,773` attrs) and `:refresh-ok` resent `1.11 MB` `30×` (`34.7 MB`) on
+  `:inferred-types` updates.
+- **Landed (red, green):** #1805 structural `attrs-hash` client caching `886c1c5d`, `0ecdbf7c`.
+- **Measured (M5 build queue `attrs-hash-1805` + live M5 server WS bench):** `InstantInitialAttributeSyncTests`,
+  `InstantLiveRefreshAttributeContextReuseTests`, and `InstantLiveFrameDecodeTests` 10/10 pass (`0.315 s`); live M5 WS
+  `:init-ok` `1,110,452 -> 709` bytes (`-99.94%`, `56.3 -> 5.0 ms`) with stale-hash auto-recovery; zero SQLite schema
+  migration and 100% backward-compatible with Instant Cloud.
+- **Released:** v1.9.89 (`docs/releases/v1.9.89.md`).
+- **Next (resume here):** pin 1.9.89 in Scribe via merge-queue and measure Build 440 vs the next cut on
+  `https://performance.pisspoursoftware.xyz/scribe` (`instant-text-per-minute`, `instant-text-per-final`,
+  `library-cpu-per-frame`).
+
 ## 2026-11-19 18:40:00 EST — lib-opt-2551 (#2551): v1.9.88, six hot paths of an all-day recording made cheaper, identical output
 
 - **Why:** the consuming app's Power Profiler traces and diskwrites reports (2026-11-16..19, builds pinning 1.9.86 and
