@@ -238,6 +238,111 @@ struct InstantInitialAttributeSyncTests {
     _ = try await runtime.closeConnection()
   }
 
+  /// #1805: once a server supplies `attrs-hash` on `init-ok`, reconnects and cold relaunches send that
+  /// `attrs-hash` on `init` and hydrate `serverAttributes` from the persisted cache when the server replies
+  /// `attrs-unchanged?: true` with no `attrs` payload.
+  @Test("Reconnect and cold relaunch send cached attrs-hash and hydrate attrs when unchanged (#1805)")
+  func cachedAttrsHashSkipsResendingAttrsAcrossReconnectAndRelaunch() async throws {
+    let cacheURL = try Self.temporaryCacheURL()
+    let wsURI = try #require(URL(string: "wss://ws.example.test/attrs-hash-cache"))
+    let hashV1 = "sha256-v1-abc123"
+    let hashV2 = "sha256-v2-def456"
+
+    // 1) First connect: no cached hash -> init has no attrs-hash; server sends full attrs + attrs-hash.
+    let firstSession = LiveReactorParitySession(messages: [
+      InstantLiveMessage(
+        op: "init-ok",
+        clientEventID: "event-init-1",
+        fields: [
+          "attrs": .array(Self.initOKAttributes),
+          "attrs-hash": .string(hashV1),
+          "auth": .null,
+          "session-id": .string("sess-1"),
+        ]
+      )
+    ])
+    let runtime1 = try await InstantRuntime.bootstrap(
+      configuration: InstantRuntimeConfiguration(
+        appID: "instant-attrs-hash-test",
+        websocketURI: wsURI,
+        persistenceURL: cacheURL,
+        initialAttributes: TodoExample.attributes,
+        liveTransport: firstSession.transport
+      )
+    )
+    _ = try await runtime1.connect()
+    let sent1 = await Self.sentMessages(from: firstSession, atLeast: 1)
+    #expect(sent1.first?.op == "init")
+    #expect(sent1.first?.fields["attrs-hash"] == nil)
+    _ = try await runtime1.closeConnection()
+
+    // 2) Cold relaunch on the same SQLite store: init sends cached attrs-hash; server omits attrs with attrs-unchanged?: true.
+    let secondSession = LiveReactorParitySession(messages: [
+      InstantLiveMessage(
+        op: "init-ok",
+        clientEventID: "event-init-2",
+        fields: [
+          "attrs-hash": .string(hashV1),
+          "attrs-unchanged?": .bool(true),
+          "auth": .null,
+          "session-id": .string("sess-2"),
+        ]
+      )
+    ])
+    let runtime2 = try await InstantRuntime.bootstrap(
+      configuration: InstantRuntimeConfiguration(
+        appID: "instant-attrs-hash-test",
+        websocketURI: wsURI,
+        persistenceURL: cacheURL,
+        initialAttributes: TodoExample.attributes,
+        liveTransport: secondSession.transport
+      )
+    )
+    _ = try await runtime2.connect()
+    let sent2 = await Self.sentMessages(from: secondSession, atLeast: 1)
+    expectNoDifference(sent2.first?.fields["attrs-hash"]?.stringValue, hashV1)
+
+    // The cached server attributes are still active for queries and mutation attribute-ID resolution.
+    let activeAttrs = await runtime2.currentLiveServerAttributesForTesting()
+    expectNoDifference(activeAttrs, Self.initOKAttributes)
+    _ = try await runtime2.closeConnection()
+
+    // 3) Schema changed on server: client sends hashV1, server sends full updated attrs + hashV2.
+    let v2Attrs = Self.initOKAttributes + [
+      .initialSyncServerAttr(id: "server-new-ns-id", namespace: "newNamespace", name: "id"),
+      .initialSyncServerAttr(id: "server-new-ns-val", namespace: "newNamespace", name: "value"),
+    ]
+    let thirdSession = LiveReactorParitySession(messages: [
+      InstantLiveMessage(
+        op: "init-ok",
+        clientEventID: "event-init-3",
+        fields: [
+          "attrs": .array(v2Attrs),
+          "attrs-hash": .string(hashV2),
+          "auth": .null,
+          "session-id": .string("sess-3"),
+        ]
+      )
+    ])
+    let runtime3 = try await InstantRuntime.bootstrap(
+      configuration: InstantRuntimeConfiguration(
+        appID: "instant-attrs-hash-test",
+        websocketURI: wsURI,
+        persistenceURL: cacheURL,
+        initialAttributes: TodoExample.attributes,
+        liveTransport: thirdSession.transport
+      )
+    )
+    _ = try await runtime3.connect()
+    let sent3 = await Self.sentMessages(from: thirdSession, atLeast: 1)
+    expectNoDifference(sent3.first?.fields["attrs-hash"]?.stringValue, hashV1)
+    let updatedAttrs = await runtime3.currentLiveServerAttributesForTesting()
+    expectNoDifference(updatedAttrs, v2Attrs)
+    let persisted = try await runtime3.persistedStoreAttributes()
+    #expect(persisted.contains { $0.namespace == "newNamespace" && $0.name == "value" })
+    _ = try await runtime3.closeConnection()
+  }
+
   /// Bounded on purpose. A regression here means the message is never sent, and this suite has
   /// to report that as a failed expectation rather than block the run waiting for it.
   private static func sentMessages(
