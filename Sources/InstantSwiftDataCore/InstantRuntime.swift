@@ -5812,6 +5812,36 @@ public final class InstantRuntime: Sendable {
     }
   }
 
+  private var serverAttributesCacheMetadataKey: String {
+    "live-server-attrs-cache:\(configuration.appID)|\(configuration.websocketURI.absoluteString)"
+  }
+
+  private func loadCachedServerAttributes() async -> InstantRuntimeLiveSession.CachedServerAttributes? {
+    guard let raw = try? await persistence.loadMetadataValue(key: serverAttributesCacheMetadataKey),
+      let data = raw.data(using: .utf8)
+    else {
+      return nil
+    }
+    return try? JSONDecoder().decode(InstantRuntimeLiveSession.CachedServerAttributes.self, from: data)
+  }
+
+  private func saveCachedServerAttributes(_ entry: InstantRuntimeLiveSession.CachedServerAttributes) async {
+    guard let data = try? JSONEncoder().encode(entry),
+      let raw = String(data: data, encoding: .utf8)
+    else {
+      return
+    }
+    try? await persistence.saveMetadataValue(
+      raw,
+      key: serverAttributesCacheMetadataKey,
+      updatedAt: configuration.now()
+    )
+  }
+
+  package func currentLiveServerAttributesForTesting() async -> [InstantLiveJSONValue] {
+    await liveSession.currentServerAttributes()
+  }
+
   @discardableResult
   @concurrent
   public func applyLiveRefresh(
@@ -9418,6 +9448,7 @@ public final class InstantRuntime: Sendable {
         }
         recordActorHop(.persistence)
         let session = try await persistence.loadAuthSession(key: authSessionKey)
+        let cachedServerAttributes = await loadCachedServerAttributes()
         recordActorHop(.operationGate)
         await operationGate.leave()
         enteredOperationGate = false
@@ -9437,7 +9468,8 @@ public final class InstantRuntime: Sendable {
                 allowsExpensiveNetworkAccess: !asksForNonexpensiveRoute
               ),
               transport: liveTransport,
-              makeID: configuration.makeID
+              makeID: configuration.makeID,
+              cachedServerAttributes: cachedServerAttributes
             )
           } catch {
             if asksForNonexpensiveRoute, !(error is CancellationError), let routeMonitor {
@@ -9459,15 +9491,28 @@ public final class InstantRuntime: Sendable {
           recordActorHop(.reconnectController)
           await reconnectController.recordSessionOpened()
           recordActorHop(.liveSession)
-          let openedServerAttributes = await liveSession.currentServerAttributes()
+          let openedServerAttributesSnapshot = await liveSession.currentServerAttributesSnapshot()
           recordActorHop(.operationGate)
           try await operationGate.enterUnlessCancelled(operation: "install opened live session")
           enteredOperationGate = true
           // Store the server's attribute set before anything reads the cache. Namespaces added
           // to the schema after this device's last sync are unknown to it until this runs, and
           // an unknown namespace cannot even be subscribed to, so nothing else would ever
-          // deliver them.
-          try await applyServerAttributesWithGateHeld(openedServerAttributes)
+          // deliver them. When the server confirmed our cached `attrs-hash` matched (#1805),
+          // those exact attributes are already persisted in SQLite.
+          if !openedServerAttributesSnapshot.unchangedOnInit {
+            try await applyServerAttributesWithGateHeld(openedServerAttributesSnapshot.attrs)
+            if let hash = openedServerAttributesSnapshot.hash, !hash.isEmpty,
+              !openedServerAttributesSnapshot.attrs.isEmpty
+            {
+              await saveCachedServerAttributes(
+                InstantRuntimeLiveSession.CachedServerAttributes(
+                  hash: hash,
+                  attrs: openedServerAttributesSnapshot.attrs
+                )
+              )
+            }
+          }
           let reservedMutationIDs = await automaticMutationRetryReservations.snapshot()
           recordActorHop(.persistence)
           let hasPersistedTransientFailure =
@@ -11037,9 +11082,15 @@ public final class InstantRuntime: Sendable {
           clientEventID: refreshOK.clientEventID,
           processedTransactionID: refreshOK.processedTransactionID,
           attrs: refreshOK.attrs.isEmpty ? serverAttributes : refreshOK.attrs,
-          computations: refreshOK.computations
+          computations: refreshOK.computations,
+          attrsHash: refreshOK.attrsHash
         )
       )
+      if !refreshOK.attrs.isEmpty, let hash = refreshOK.attrsHash, !hash.isEmpty {
+        await saveCachedServerAttributes(
+          InstantRuntimeLiveSession.CachedServerAttributes(hash: hash, attrs: refreshOK.attrs)
+        )
+      }
       // A refused re-send waiting for a result that shows its values may resolve now (#441).
       await resolveParkedRefusalsIfNeeded()
 

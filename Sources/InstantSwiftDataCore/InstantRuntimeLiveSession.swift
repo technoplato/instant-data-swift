@@ -788,9 +788,27 @@ package actor InstantRuntimeLiveSession {
   /// add-query-exists), cleared by a server error for it (library-78, item 7). While a query is answered on the open
   /// socket, the store holds the server's result for it and every refresh since.
   private var answeredQueryGenerations: [String: Int] = [:]
+  /// Cached server attribute catalog paired with the server's structural `attrs-hash` (#1805).
+  struct CachedServerAttributes: Hashable, Sendable, Codable {
+    var hash: String
+    var attrs: [InstantLiveJSONValue]
+  }
+
+  struct ServerAttributesSnapshot: Sendable {
+    var attrs: [InstantLiveJSONValue]
+    var hash: String?
+    var unchangedOnInit: Bool
+  }
+
   private var serverAttributes: [InstantLiveJSONValue] = [] {
     didSet { attributeIDResolver = nil }
   }
+  /// Most recent server attributes + structural hash for a given `(appID, websocketURI)`, retained across
+  /// reconnects so `init` can send `attrs-hash` and hydrate `serverAttributes` when the server replies
+  /// `attrs-unchanged?: true` (#1805).
+  private var lastKnownServerAttributes: (cacheKey: String, entry: CachedServerAttributes)?
+  private var currentServerAttributesCacheKey: String?
+  private var lastInitAttributesUnchanged = false
   /// `serverAttributes` indexed for the wire encoder, built by the first send after they change and kept for every
   /// send until they change again (#1492): rebuilt per send, the index cost about 1.2 ms of CPU a send with 2,283
   /// attributes, while init-ok sets them once per connection and a refresh-ok only when they changed (#303).
@@ -1215,7 +1233,8 @@ package actor InstantRuntimeLiveSession {
   func open(
     request: InstantLiveSessionRequest,
     transport: InstantLiveTransportClient,
-    makeID: @escaping @Sendable () -> String
+    makeID: @escaping @Sendable () -> String,
+    cachedServerAttributes: CachedServerAttributes? = nil
   ) async throws {
     InstantDiagnostics.shared.record(
       .debug,
@@ -1262,8 +1281,25 @@ package actor InstantRuntimeLiveSession {
     // suspended, and the generation mismatch makes the old tail inert.
     await replacedReceiver.wait()
     receiverTaskOwner.resume()
+    let cacheKey = "\(request.appID)|\(request.websocketURI.absoluteString)"
+    let usableCached: CachedServerAttributes? = {
+      if let mem = lastKnownServerAttributes, mem.cacheKey == cacheKey, !mem.entry.hash.isEmpty, !mem.entry.attrs.isEmpty {
+        return mem.entry
+      }
+      if let disk = cachedServerAttributes, !disk.hash.isEmpty, !disk.attrs.isEmpty {
+        return disk
+      }
+      return nil
+    }()
+    let effectiveRequest: InstantLiveSessionRequest = {
+      var copy = request
+      if copy.attrsHash == nil, let usableCached {
+        copy.attrsHash = usableCached.hash
+      }
+      return copy
+    }()
     let opened = try await transport.connectSession(
-      request,
+      effectiveRequest,
       operation: "connect Instant live transport"
     )
     do {
@@ -1272,7 +1308,7 @@ package actor InstantRuntimeLiveSession {
         timeoutMilliseconds: instantLiveOperationTimeoutMilliseconds,
         onAbandon: { opened.abort() }
       ) {
-        try await opened.send(request.initMessage(clientEventID: makeID()))
+        try await opened.send(effectiveRequest.initMessage(clientEventID: makeID()))
       }
       let event = try await instantLiveWithTimeout(
         operation: "open Instant live session",
@@ -1292,7 +1328,20 @@ package actor InstantRuntimeLiveSession {
           )
         }
         self.session = opened
-        self.serverAttributes = initOK.attrs
+        self.currentServerAttributesCacheKey = cacheKey
+        if initOK.attrsUnchanged, initOK.attrs.isEmpty, let usableCached,
+          initOK.attrsHash == nil || initOK.attrsHash == usableCached.hash
+        {
+          self.serverAttributes = usableCached.attrs
+          self.lastKnownServerAttributes = (cacheKey, usableCached)
+          self.lastInitAttributesUnchanged = true
+        } else {
+          self.serverAttributes = initOK.attrs
+          self.lastInitAttributesUnchanged = false
+          if !initOK.attrs.isEmpty, let hash = initOK.attrsHash, !hash.isEmpty {
+            self.lastKnownServerAttributes = (cacheKey, CachedServerAttributes(hash: hash, attrs: initOK.attrs))
+          }
+        }
         self.makeID = makeID
         self.sessionID = initOK.sessionID
         self.isOpened = true
@@ -1305,7 +1354,8 @@ package actor InstantRuntimeLiveSession {
           metadata: [
             "appID": request.appID,
             "sessionID": initOK.sessionID,
-            "serverAttributeCount": String(initOK.attrs.count),
+            "serverAttributeCount": String(self.serverAttributes.count),
+            "attrsUnchanged": String(self.lastInitAttributesUnchanged),
           ]
         )
 
@@ -1820,6 +1870,18 @@ package actor InstantRuntimeLiveSession {
   /// recent `refresh-ok` that carried one.
   func currentServerAttributes() -> [InstantLiveJSONValue] {
     serverAttributes
+  }
+
+  /// Snapshot of the current session's server attributes, structural hash, and whether `init-ok` skipped them (#1805).
+  func currentServerAttributesSnapshot() -> ServerAttributesSnapshot {
+    let hash = lastKnownServerAttributes?.cacheKey == currentServerAttributesCacheKey
+      ? lastKnownServerAttributes?.entry.hash
+      : nil
+    return ServerAttributesSnapshot(
+      attrs: serverAttributes,
+      hash: hash,
+      unchangedOnInit: lastInitAttributesUnchanged
+    )
   }
 
   func attributeResolverBuildCountForTesting() -> Int {
@@ -2556,6 +2618,9 @@ package actor InstantRuntimeLiveSession {
     switch event {
     case let .refreshOK(refreshOK) where !refreshOK.attrs.isEmpty:
       serverAttributes = refreshOK.attrs
+      if let hash = refreshOK.attrsHash, !hash.isEmpty, let cacheKey = currentServerAttributesCacheKey {
+        lastKnownServerAttributes = (cacheKey, CachedServerAttributes(hash: hash, attrs: refreshOK.attrs))
+      }
     case let .transactOK(transactOK):
       if let clientEventID = transactOK.clientEventID {
         inFlightMutationIDs.remove(clientEventID)

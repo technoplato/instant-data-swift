@@ -160,7 +160,8 @@ extension InstantLiveMessage {
     refreshToken: String? = nil,
     adminToken: String? = nil,
     clientEventID: String,
-    versions: [String: String] = InstantLiveMessage.defaultVersions
+    versions: [String: String] = InstantLiveMessage.defaultVersions,
+    attrsHash: String? = nil
   ) -> Self {
     var fields: [String: InstantLiveJSONValue] = [
       "app-id": .string(appID),
@@ -171,6 +172,9 @@ extension InstantLiveMessage {
     }
     if let adminToken, !adminToken.isEmpty {
       fields["__admin-token"] = .string(adminToken)
+    }
+    if let attrsHash, !attrsHash.isEmpty {
+      fields["attrs-hash"] = .string(attrsHash)
     }
     return Self(op: "init", clientEventID: clientEventID, fields: fields)
   }
@@ -275,17 +279,25 @@ public struct InstantLiveInitOK: Hashable, Sendable {
   public var sessionID: String
   public var attrs: [InstantLiveJSONValue]
   public var auth: InstantLiveJSONValue?
+  /// Structural hash of the server's attribute catalog, when supplied by the server (#1805).
+  public var attrsHash: String?
+  /// True when the server omitted `attrs` because the client's `attrs-hash` matched (#1805).
+  public var attrsUnchanged: Bool
 
   public init(
     clientEventID: String?,
     sessionID: String,
     attrs: [InstantLiveJSONValue],
-    auth: InstantLiveJSONValue? = nil
+    auth: InstantLiveJSONValue? = nil,
+    attrsHash: String? = nil,
+    attrsUnchanged: Bool = false
   ) {
     self.clientEventID = clientEventID
     self.sessionID = sessionID
     self.attrs = attrs
     self.auth = auth
+    self.attrsHash = attrsHash
+    self.attrsUnchanged = attrsUnchanged
   }
 }
 
@@ -316,17 +328,21 @@ public struct InstantLiveRefreshOK: Hashable, Sendable {
   public var processedTransactionID: String?
   public var attrs: [InstantLiveJSONValue]
   public var computations: [InstantLiveJSONValue]
+  /// Updated structural hash of the server's attribute catalog, when supplied on schema change (#1805).
+  public var attrsHash: String?
 
   public init(
     clientEventID: String?,
     processedTransactionID: String?,
     attrs: [InstantLiveJSONValue],
-    computations: [InstantLiveJSONValue]
+    computations: [InstantLiveJSONValue],
+    attrsHash: String? = nil
   ) {
     self.clientEventID = clientEventID
     self.processedTransactionID = processedTransactionID
     self.attrs = attrs
     self.computations = computations
+    self.attrsHash = attrsHash
   }
 }
 
@@ -543,7 +559,9 @@ public enum InstantLiveServerEvent: Hashable, Sendable {
           clientEventID: message.clientEventID,
           sessionID: message.fields["session-id"]?.stringValue ?? "",
           attrs: message.fields["attrs"]?.arrayValue ?? [],
-          auth: message.fields["auth"]
+          auth: message.fields["auth"],
+          attrsHash: message.fields["attrs-hash"]?.stringValue,
+          attrsUnchanged: message.fields["attrs-unchanged?"] == .bool(true)
         )
       )
 
@@ -575,7 +593,8 @@ public enum InstantLiveServerEvent: Hashable, Sendable {
           clientEventID: message.clientEventID,
           processedTransactionID: message.fields["processed-tx-id"]?.scalarStringValue,
           attrs: message.fields["attrs"]?.arrayValue ?? [],
-          computations: message.fields["computations"]?.arrayValue ?? []
+          computations: message.fields["computations"]?.arrayValue ?? [],
+          attrsHash: message.fields["attrs-hash"]?.stringValue
         )
       )
 
@@ -752,6 +771,8 @@ public struct InstantLiveSessionRequest: Hashable, Sendable {
   /// ``InstantLiveTransportClient/networkPath`` has one, and the live transport passes it to its `URLRequest`. A custom
   /// transport may ignore it.
   public var allowsExpensiveNetworkAccess: Bool
+  /// Optional cached structural `attrs-hash` from a prior `init-ok` or `refresh-ok` (#1805).
+  public var attrsHash: String?
 
   public init(
     appID: String,
@@ -759,7 +780,8 @@ public struct InstantLiveSessionRequest: Hashable, Sendable {
     refreshToken: String? = nil,
     adminToken: String? = nil,
     versions: [String: String] = InstantLiveMessage.defaultVersions,
-    allowsExpensiveNetworkAccess: Bool = true
+    allowsExpensiveNetworkAccess: Bool = true,
+    attrsHash: String? = nil
   ) {
     self.appID = appID
     self.websocketURI = websocketURI
@@ -767,6 +789,7 @@ public struct InstantLiveSessionRequest: Hashable, Sendable {
     self.adminToken = adminToken
     self.versions = versions
     self.allowsExpensiveNetworkAccess = allowsExpensiveNetworkAccess
+    self.attrsHash = attrsHash
   }
 
   public func sessionURL() throws -> URL {
@@ -811,7 +834,8 @@ public struct InstantLiveSessionRequest: Hashable, Sendable {
       refreshToken: refreshToken,
       adminToken: adminToken,
       clientEventID: clientEventID,
-      versions: versions
+      versions: versions,
+      attrsHash: attrsHash
     )
   }
 }
